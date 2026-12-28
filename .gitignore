@@ -1,0 +1,12 @@
+bin/
+obj/
+publish/
+artifacts/
+.vs/
+*.user
+# Sounds and songs belong to their makers, not in here
+*.sf2
+*.mid
+*.midi
+*.kar
+*.mxl
