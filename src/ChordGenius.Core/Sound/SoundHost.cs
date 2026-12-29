@@ -14,7 +14,9 @@ public static class SoundHost
         using var self = Process.GetCurrentProcess();
         self.PriorityClass = ProcessPriorityClass.High;
         using var ring = new NoteRing(link, create: false);
-        using var engine = new SoundEngine(mixer => { while (ring.TryRead(out var part, out var message)) mixer.Play(part, message); });
+        using var voice = new NoteRing(SoundClient.VoiceOf(link), create: false);
+        using var engine = new SoundEngine(mixer => { while (ring.TryRead(out var part, out var message)) mixer.Play(part, message); },
+            (pitch, level) => voice.Write((SoundPart)(int)(level * SoundClient.LevelSteps), BitConverter.SingleToInt32Bits(pitch)));
         // The audio driver wants to be used from one thread only: this one
         using var work = new BlockingCollection<Action>();
         var driver = "";
@@ -59,6 +61,11 @@ public static class SoundHost
                 case SoundCommandKind.Stop: engine.Stop(); break;
                 case SoundCommandKind.Volume: engine.SetVolume(command.Part, command.Value); break;
                 case SoundCommandKind.Instrument when command.Instrument is { } instrument: engine.SetInstrument(command.Part == SoundPart.Left, instrument); break;
+                case SoundCommandKind.Microphone:
+                    if (engine.Microphone == (int)command.Value) break;
+                    engine.Microphone = (int)command.Value;
+                    if (engine.Running) engine.Start(driver);
+                    break;
                 case SoundCommandKind.Band: engine.BandFile = command.Text; break;
             }
         }

@@ -3,15 +3,15 @@ using MeltySynth;
 
 namespace ChordGenius.Core.Sound;
 
-public enum SoundPart { Right, Left, Band }
+public enum SoundPart { Right, Left, Band, Click }
 
 /// <summary>
-/// Turns MIDI messages into sound: a synthesizer for each hand and one for the band and the metronome. <see cref="Render"/> runs on
+/// Turns MIDI messages into sound: a synthesizer for each hand and one each for the band and the metronome. <see cref="Render"/> runs on
 /// the audio thread, which must never wait, so everything reaches it through queues and swapped references.
 /// </summary>
 public sealed class SoundMixer(int sampleRate)
 {
-    private const int Parts = 3, DrumChannel = 9;
+    private const int Parts = 4, DrumChannel = 9;
     /// <summary>Loudness of one ordinary note after levelling. Leaves room for two full hands.</summary>
     private const double WantedLevel = 0.055;
 
@@ -22,13 +22,13 @@ public sealed class SoundMixer(int sampleRate)
     }
 
     private readonly Voice?[] voices = new Voice?[Parts];
-    private readonly ConcurrentQueue<int>[] queues = [new(), new(), new()];
-    private readonly float[] volumes = [1, 1, 1];
+    private readonly ConcurrentQueue<int>[] queues = [new(), new(), new(), new()];
+    private readonly float[] volumes = [1, 1, 1, 1], reached = [1, 1, 1, 1];
     private float[] left = [], right = [];
 
     public int SampleRate { get; } = sampleRate;
 
-    public void SetVolume(SoundPart part, double volume) => volumes[(int)part] = (float)Math.Clamp(volume, 0, 2);
+    public void SetVolume(SoundPart part, double volume) => volumes[(int)part] = (float)Math.Clamp(volume, 0, 16);
 
     /// <summary>For the band the channels of the messages stay as they are; a hand always plays its one instrument.</summary>
     public void Play(SoundPart part, int message)
@@ -48,7 +48,7 @@ public sealed class SoundMixer(int sampleRate)
         Volatile.Write(ref voices[(int)part], new Voice(synth, (float)gain));
     }
 
-    /// <summary>The band chooses its own instruments with program changes.</summary>
+    /// <summary>The band chooses its own instruments with program changes. The metronome is levelled by itself, the band for each song (see BandLevel).</summary>
     public void SetBand(SoundFont font)
     {
         const double woodBlock = 0.16; // how loud a normal metronome click is
@@ -58,7 +58,8 @@ public sealed class SoundMixer(int sampleRate)
         synth.Render(l, r);
         var peak = l.Concat(r).Max(Math.Abs);
         synth.Reset();
-        Volatile.Write(ref voices[(int)SoundPart.Band], new Voice(synth, (float)(peak > 0 ? Math.Clamp(woodBlock / peak, 0.1, 8) : 1)));
+        Volatile.Write(ref voices[(int)SoundPart.Click], new Voice(synth, (float)(peak > 0 ? Math.Clamp(woodBlock / peak, 0.1, 8) : 1)));
+        Volatile.Write(ref voices[(int)SoundPart.Band], new Voice(Create(font), 1));
     }
 
     /// <summary>Fills a block with left and right samples in turn.</summary>
@@ -71,14 +72,18 @@ public sealed class SoundMixer(int sampleRate)
         {
             var voice = Volatile.Read(ref voices[part]);
             while (queues[part].TryDequeue(out var message))
-                voice?.Synth.ProcessMidiMessage(part == (int)SoundPart.Band ? message & 0x0F : 0, message & 0xF0, (message >> 8) & 0x7F, (message >> 16) & 0x7F);
+                voice?.Synth.ProcessMidiMessage(part >= (int)SoundPart.Band ? message & 0x0F : 0, message & 0xF0, (message >> 8) & 0x7F, (message >> 16) & 0x7F);
             if (voice is null) continue;
             var l = left.AsSpan(0, frames);
             var r = right.AsSpan(0, frames);
             voice.Synth.Render(l, r);
-            var gain = voice.Gain * volumes[part];
+            // Glide to a new volume within the block: a jump would tick
+            var gain = voice.Gain * reached[part];
+            var step = frames == 0 ? 0 : (voice.Gain * volumes[part] - gain) / frames;
+            reached[part] = volumes[part];
             for (var i = 0; i < frames; i++)
             {
+                gain += step;
                 output[2 * i] += l[i] * gain;
                 output[2 * i + 1] += r[i] * gain;
             }

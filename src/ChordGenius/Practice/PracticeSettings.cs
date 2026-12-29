@@ -13,6 +13,14 @@ internal sealed class PracticeSettings
     public bool TopNoteOnly { get; set; }
     /// <summary>One note at a time and simple chords.</summary>
     public bool Easy { get; set; } = true;
+    /// <summary>Show the words while playing.</summary>
+    public bool ShowLyrics { get; set; } = true;
+    /// <summary>The input with the microphone. Only used in Sing mode.</summary>
+    public int Microphone { get; set; }
+    /// <summary>The voice must be louder than this (dB) to count. Only for microphones that also pick up the band from the loudspeakers.</summary>
+    public int VoiceThresholdDb { get; set; } = -52;
+    /// <summary>How loud the melody is played along while singing; 0 = not.</summary>
+    public double MelodyHelp { get; set; }
     public bool KeyLights { get; set; } = true;
     public bool Backing { get; set; } = true;
     public bool Metronome { get; set; }

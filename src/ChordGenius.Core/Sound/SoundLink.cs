@@ -49,9 +49,11 @@ internal sealed class NoteRing : IDisposable
     }
 }
 
-internal enum SoundCommandKind { Start, Stop, Volume, Instrument, Band }
+internal enum SoundCommandKind { Start, Stop, Volume, Instrument, Band, Microphone }
 
 internal sealed record SoundCommand(SoundCommandKind Kind, SoundPart Part = default, double Value = 0, string Text = "", Instrument? Instrument = null);
 
 /// <param name="Loaded">Counts the sounds that were made ready.</param>
-internal sealed record SoundStatus(bool Running, string? Problem, string Driver, double DelayMs, int Late, double SlowestMs, double LongestGapMs, int Loaded);
+/// <param name="Inputs">The names of the inputs of the audio interface, one on each line.</param>
+/// <param name="Listening">The microphone is on.</param>
+internal sealed record SoundStatus(bool Running, string? Problem, string Driver, double DelayMs, int Late, double SlowestMs, double LongestGapMs, int Loaded, string Inputs = "", bool Listening = false);

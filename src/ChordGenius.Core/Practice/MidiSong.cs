@@ -23,6 +23,7 @@ public static class MidiSong
         var programs = new Dictionary<int, (long Tick, int Program)>();
         var volumes = new Dictionary<int, int>();
         long lastTick = 0;
+        var words = new Dictionary<(int Track, int Kind), List<(long Tick, string Text)>>();
 
         for (var t = 0; t < trackCount && reader.Position + 8 <= data.Length; t++)
         {
@@ -45,6 +46,11 @@ public static class MidiSong
                     var length = reader.VarInt();
                     var next = reader.Position + length;
                     if (meta == 0x03 && name.Length == 0) name = reader.Text(length).Trim();
+                    else if (meta is 0x01 or 0x05) // karaoke files use ordinary text for the words
+                    {
+                        if (!words.TryGetValue((t, meta), out var list)) words[(t, meta)] = list = [];
+                        list.Add((tick, reader.Words(length)));
+                    }
                     else if (meta == 0x51 && length == 3) tempos[tick] = reader.Int(3) / 1_000_000.0;
                     else if (meta == 0x58 && length >= 2)
                     {
@@ -103,7 +109,17 @@ public static class MidiSong
                     var start = time.Seconds(n.Start / (double)division);
                     return new SongNote(start, time.Seconds((n.Start + n.Length) / (double)division) - start, n.Pitch, n.Velocity);
                 }).ToList(), volumes.GetValueOrDefault(t.Channel, 100))).ToList(),
-            [], bars, beats);
+            [], bars, beats)
+        {
+            Lyrics = LyricReader.FromEvents(FindWords(words.Values).Select(w => (time.Seconds(w.Tick / (double)division), w.Text))),
+        };
+    }
+
+    /// <summary>The real words, and not a few remarks such as who made the file.</summary>
+    private static List<(long Tick, string Text)> FindWords(IEnumerable<List<(long Tick, string Text)>> found)
+    {
+        const int fewest = 8;
+        return found.Where(w => w.Select(x => x.Tick).Distinct().Count() >= fewest).MaxBy(w => w.Count) ?? [];
     }
 
     /// <summary>Bar and beat times. Compound time (6/8, 12/8) and 3/8 count the bar in dotted quarters.</summary>
@@ -149,6 +165,13 @@ public static class MidiSong
                 if (b < 0x80) break;
             }
             return value;
+        }
+        /// <summary>Newer files have UTF-8, older ones one byte for each letter.</summary>
+        public string Words(int length)
+        {
+            var bytes = data.AsSpan(Position, Math.Min(length, data.Length - Position));
+            try { return new UTF8Encoding(false, throwOnInvalidBytes: true).GetString(bytes); }
+            catch (DecoderFallbackException) { return Encoding.Latin1.GetString(bytes); }
         }
         public string Text(int length)
         {

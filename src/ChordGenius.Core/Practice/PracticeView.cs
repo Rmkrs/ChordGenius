@@ -8,11 +8,13 @@ public sealed class PracticeView : Drawing
     private string notice = "";
     private long noticeAt = long.MinValue / 2;
 
-    /// <summary>Shows a short message for a moment.</summary>
+    /// <summary>The words to show above the falling notes; empty for none.</summary>
+    public IReadOnlyList<LyricLine> Words { get; set; } = [];
     /// <summary>The player has a Roli: name its own buttons, because that is where the hands are.</summary>
     public bool OnRoli { get; set; }
     /// <summary>The trouble spot that comes after this loop, for example "bars 3-4"; null when none are left.</summary>
     public string? NextLoop { get; set; }
+    /// <summary>Shows a short message for a moment.</summary>
     public void Notice(string text) => (notice, noticeAt) = (text, Environment.TickCount64);
 
     /// <summary>The best score ever for this song, 0 if there is none.</summary>
@@ -53,6 +55,7 @@ public sealed class PracticeView : Drawing
         DrawLine(canvas, width, keyboardTop, scale, session.Frozen, now);
         DrawKeyboard(canvas, song, layout, session, keyboardTop, height, scale, now);
         DrawHits(canvas, song, layout, session, keyboardTop, scale);
+        if (Words.Count > 0) DrawLyrics(canvas, Words, session.PicturePosition, session.Pace, width / 2f, width * 0.6f, 62 * scale, 36 * scale, panel: true);
         DrawHeader(canvas, session, width, keyboardTop, scale, waiting);
         const int noticeLasts = 1800;
         var left = noticeAt + noticeLasts - Environment.TickCount64;
@@ -301,7 +304,7 @@ public sealed class PracticeView : Drawing
             Write(canvas, streak, width - 18 * scale, 86 * scale, 20 * scale, session.Multiplier > 1 ? Good : Quiet, SKTextAlign.Right, true);
             Write(canvas, Record > 0 ? $"best {session.BestPoints:N0}  ·  record {Record:N0}" : $"best {session.BestPoints:N0}", width - 18 * scale, 112 * scale, 17 * scale, Quiet, SKTextAlign.Right);
             var lost = session.Position - session.LostStreakAt;
-            if (lost is >= 0 and < 1.2) Write(canvas, "Streak lost!", width / 2f, 90 * scale, 40 * scale, Bad.WithAlpha((byte)(255 * (1 - lost / 1.2))), SKTextAlign.Center, true);
+            if (lost is >= 0 and < 1.2) Write(canvas, "Streak lost!", width / 2f, 170 * scale, 40 * scale, Bad.WithAlpha((byte)(255 * (1 - lost / 1.2))), SKTextAlign.Center, true);
         }
 
         if (session.Replay is not null)

@@ -541,7 +541,7 @@ public class PracticeSessionTests
         {
             var before = sounds.Count;
             s.Update(now += 1);
-            clicks.AddRange(sounds.Skip(before).Where(x => x is { On: true, Channel: SongTrack.DrumChannel }).Select(x => (Math.Round(s.Position), x.Pitch)));
+            clicks.AddRange(sounds.Skip(before).Where(x => x is { On: true, Channel: Sound.Metronome }).Select(x => (Math.Round(s.Position), x.Pitch)));
         }
         Assert.Equal([(-2, 77), (-1, 77), (0, 76), (1, 77), (2, 77), (3, 77), (4, 76)], clicks);
         s.Silence();
@@ -591,7 +591,7 @@ public class PracticeSessionTests
         var s = Open(PracticeMode.Play, "C4 D4 E4 F4", "C:4");
         (s.MetronomeOn, s.MetronomeLevel) = (true, level);
         RunTo(s, 1.5);
-        var clicks = sounds.Where(x => x is { On: true, Channel: SongTrack.DrumChannel }).ToList();
+        var clicks = sounds.Where(x => x is { On: true, Channel: Sound.Metronome }).ToList();
         Assert.Equal([other, other, first, other], clicks.Select(c => c.Velocity));
     }
 

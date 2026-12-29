@@ -36,6 +36,30 @@ internal sealed class PracticePlayer : IDisposable
     }
 
     public bool LightsOn { get; set; } = true;
+    /// <summary>Judges the voice in Sing mode. Use it only inside <see cref="With(Action{PracticeSession, double})"/>.</summary>
+    public SingJudge? Judge { get; private set; }
+    private bool sungTold;
+    /// <summary>A song was sung from beginning to end: points, percentage and every note. Raised on the practice thread.</summary>
+    public event Action<int, double, List<SungMark>, VoiceLine>? SungFinished;
+
+    public void SetJudge(SingJudge? judge)
+    {
+        lock (sync) (Judge, sungTold) = (judge, false);
+    }
+
+    /// <summary>What reaches us was sung a moment ago, to music that was sent out a moment before that.</summary>
+    private void Listen(PracticeSession singing)
+    {
+        const double detector = 0.018;
+        var delay = (detector + 2 * engine.DelayMs / 1000) * singing.Pace;
+        while (engine.TryHear(out var pitch, out var level)) Judge?.Hear(singing.Position - delay, pitch, level);
+        if (!singing.Finished) sungTold = false;
+        else if (!sungTold && Judge is { WholeSong: true } judge && singing.Mode == PracticeMode.Sing)
+        {
+            sungTold = true;
+            SungFinished?.Invoke(judge.Points, judge.Percent, judge.Marks(), new VoiceLine([.. judge.Line.At], [.. judge.Line.Pitch], [.. judge.Line.Level]));
+        }
+    }
     public string? BackingProblem { get; private set; }
 
     /// <summary>Everything that touches the session goes through here.</summary>
@@ -163,6 +187,7 @@ internal sealed class PracticePlayer : IDisposable
                 {
                     while (played.TryDequeue(out var key)) key(session);
                     session.Update(service.Now);
+                    Listen(session);
                     ShowLights(LightsOn ? session.Lights() : []);
                 }
             }
@@ -173,17 +198,25 @@ internal sealed class PracticePlayer : IDisposable
 
     private void Play(Sound sound)
     {
-        if (sound.Channel < 0) service.Configure(router => router.PlayExtra(sound.On, sound.Channel == Sound.LeftHand, sound.Pitch, sound.Velocity));
+        if (sound.Channel == Sound.Metronome)
+        {
+            var click = (sound.On ? 0x90 : 0x80) | SongTrack.DrumChannel | (sound.Pitch << 8) | (sound.Velocity << 16);
+            if (engine.HasBand) engine.PlayClick(click); else SendToSynth(click);
+        }
+        else if (sound.Channel < 0) service.Configure(router => router.PlayExtra(sound.On, sound.Channel == Sound.LeftHand, sound.Pitch, sound.Velocity));
         else SendToSynth((sound.On ? 0x90 : 0x80) | sound.Channel | (sound.Pitch << 8) | (sound.Velocity << 16));
     }
 
     private void SendPrograms()
     {
         if (session is null) return;
-        foreach (var track in session.Arrangement.Backing.Where(t => !t.IsDrums))
+        engine.BandGain = BandLevel.Gain(session.Arrangement.Backing);
+        foreach (var track in session.Arrangement.Backing)
         {
             const int volume = 7;
-            SendToSynth(0xC0 | track.Channel | (track.Program << 8));
+            // In the synthesizer of Windows the metronome is one of the drums
+            if (track.IsDrums && !engine.HasBand) continue;
+            if (!track.IsDrums) SendToSynth(0xC0 | track.Channel | (track.Program << 8));
             SendToSynth(0xB0 | track.Channel | (volume << 8) | (track.Volume << 16));
         }
     }

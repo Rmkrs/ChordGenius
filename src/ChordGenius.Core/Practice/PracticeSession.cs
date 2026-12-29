@@ -8,12 +8,14 @@ public enum PracticeMode
     Play,
     /// <summary>The computer plays everything.</summary>
     Listen,
+    /// <summary>The computer plays everything but the melody: that is for the voice. See <see cref="SingJudge"/>.</summary>
+    Sing,
 }
 
 /// <param name="Channel">One of the player's own hands, or a channel of the backing band.</param>
 public readonly record struct Sound(bool On, int Pitch, int Velocity, int Channel)
 {
-    public const int RightHand = -1, LeftHand = -2;
+    public const int RightHand = -1, LeftHand = -2, Metronome = -3;
 }
 
 /// <summary>
@@ -156,6 +158,8 @@ public sealed class PracticeSession
     public bool RightIsMine { get; private set; } = true;
     public bool LeftIsMine { get; private set; } = true;
     public bool BackingOn { get; set; }
+    /// <summary>How loud the melody is played along with a singer; 0 = not at all, 1 = as in the song.</summary>
+    public double MelodyHelp { get; set; }
     public bool MetronomeOn { get; set; }
     /// <summary>1 = normal.</summary>
     public double MetronomeLevel { get; set; } = 1;
@@ -192,7 +196,7 @@ public sealed class PracticeSession
     /// <summary>The last wrong key and when (ms).</summary>
     public (int Key, double At) Wrong { get; private set; } = (-1, double.MinValue);
 
-    public bool IsMine(Target target) => Mode != PracticeMode.Listen && (target.IsChord ? LeftIsMine : RightIsMine) && InLoop(target);
+    public bool IsMine(Target target) => Mode is PracticeMode.Learn or PracticeMode.Play && (target.IsChord ? LeftIsMine : RightIsMine) && InLoop(target);
 
     private bool InLoop(Target target) => Loop is not { } loop || (target.Start >= loop.From - 0.02 && target.Start < loop.To - 0.02);
 
@@ -291,7 +295,7 @@ public sealed class PracticeSession
         PlayRecordedUntil(wanted);
         Advance(Math.Max(wanted, Position), elapsed);
         // The last note may still come a little late
-        if (Loop is { } loop && Position >= loop.To + (Mode == PracticeMode.Listen ? 0 : LateWhenPlaying + 0.05) * Speed)
+        if (Loop is { } loop && Position >= loop.To + (Mode is PracticeMode.Listen or PracticeMode.Sing ? 0 : LateWhenPlaying + 0.05) * Speed)
         {
             EndLoopRound();
             return;
@@ -331,7 +335,8 @@ public sealed class PracticeSession
             {
                 Mark(target, TargetState.Hit);
                 if (target.Chord is { } chord) foreach (var note in chord.Notes(withBass: true)) Start(note, 70, Sound.LeftHand, target.End);
-                else Start(target.Keys[0], target.Velocity, Sound.RightHand, target.End);
+                else if (Mode != PracticeMode.Sing) Start(target.Keys[0], target.Velocity, Sound.RightHand, target.End);
+                else if (MelodyHelp > 0) Start(target.Keys[0], Math.Clamp((int)(target.Velocity * MelodyHelp), 1, 127), Sound.RightHand, target.End);
             }
             else if (!TryHeldChord(target) && Mode == PracticeMode.Play && target.Start + LateWhenPlaying * Speed < Position) Miss(target);
         }
@@ -345,11 +350,11 @@ public sealed class PracticeSession
         {
             const int highWoodBlock = 76, lowWoodBlock = 77;
             var (at, first) = clicks[nextClick++];
-            if (MetronomeOn && !Frozen) Start(first ? highWoodBlock : lowWoodBlock, Math.Clamp((int)((first ? 115 : 80) * MetronomeLevel), 1, 127), SongTrack.DrumChannel, at + 0.05);
+            if (MetronomeOn && !Frozen) Start(first ? highWoodBlock : lowWoodBlock, Math.Clamp((int)((first ? 115 : 80) * MetronomeLevel), 1, 127), Sound.Metronome, at + 0.05);
         }
         for (var i = sounding.Count - 1; i >= 0; i--)
         {
-            if (sounding[i].End > Position + (sounding[i].Off.Channel >= 0 ? BackingLead * Pace : 0)) continue;
+            if (sounding[i].End > Position + (sounding[i].Off.Channel is >= 0 or Sound.Metronome ? BackingLead * Pace : 0)) continue;
             play(sounding[i].Off);
             sounding.RemoveAt(i);
         }
@@ -478,7 +483,7 @@ public sealed class PracticeSession
             return;
         }
         pressed.Add(key);
-        if (onlyShow || !RightIsMine || Mode == PracticeMode.Listen) return;
+        if (onlyShow || !RightIsMine || Mode is PracticeMode.Listen or PracticeMode.Sing) return;
         var match = Closest(t => !t.IsChord && t.Keys[0] == key);
         if (match is not null) Hit(match);
         else Wrong = (key, now);

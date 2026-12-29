@@ -3,18 +3,18 @@ using SkiaSharp;
 
 namespace ChordGenius.Core.Practice;
 
-public enum HistoryAction { Select, Replay, Remove, RemoveAll, Close }
+public enum HistoryAction { Select, Replay, Remove, RemoveAll, Close, Compare }
 
 /// <summary>Draws everything about earlier rounds of a song: the list, where the points went, and where in the song that was.</summary>
-public sealed class HistoryView : Drawing
+public sealed class HistoryView : HistoryDrawing
 {
-    private static readonly SKColor Panel = new(0x16, 0x18, 0x21), PanelLight = new(0x22, 0x26, 0x33), Purple = new(0xB9, 0x8C, 0xFF), Gold = new(0xFF, 0xD2, 0x4A);
+    private static readonly SKColor Purple = new(0xB9, 0x8C, 0xFF), Gold = new(0xFF, 0xD2, 0x4A);
     private readonly List<(SKRect Area, HistoryAction Action, Take? Take, double At)> buttons = [];
     private SKRect song;
     private float scroll, longest;
-    private float u; // one unit, about a pixel on a window 1000 high
 
-    public SKPoint Mouse { get; set; } = new(-1, -1);
+    /// <summary>The round that the selected one is compared with, if any.</summary>
+    public Take? ComparedWith { get; set; }
 
     private float? dragFrom;
     private Take? shown;
@@ -74,7 +74,8 @@ public sealed class HistoryView : Drawing
         var margin = 28 * u;
         Write(canvas, title, margin, 52 * u, 32 * u, Text, SKTextAlign.Left, true);
         var record = takes.MaxBy(t => t.Card.Score);
-        Write(canvas, record is null ? "" : $"Played {takes.Count} time{(takes.Count == 1 ? "" : "s")}  ·  record {record.Card.Score:N0}, {When(record.At, now)}", margin, 82 * u, 18 * u, Quiet, SKTextAlign.Left);
+        if (ComparedWith is not null) Write(canvas, "Click the round to compare with", margin, 82 * u, 18 * u, Earlier, SKTextAlign.Left);
+        else Write(canvas, record is null ? "" : $"Played {takes.Count} time{(takes.Count == 1 ? "" : "s")}  ·  record {record.Card.Score:N0}, {When(record.At, now)}", margin, 82 * u, 18 * u, Quiet, SKTextAlign.Left);
         var x = Button(canvas, "Back", width - margin, 30 * u, HistoryAction.Close, null, PanelLight);
         if (takes.Count > 0) Button(canvas, "Remove all...", x - 10 * u, 30 * u, HistoryAction.RemoveAll, null, PanelLight);
 
@@ -87,7 +88,18 @@ public sealed class HistoryView : Drawing
         var top = 108 * u;
         var listWidth = Math.Clamp(width * 0.29f, 330 * u, 520 * u);
         DrawList(canvas, new SKRect(margin, top, margin + listWidth, height - margin), takes, selected, record, now);
-        DrawTake(canvas, new SKRect(margin * 2 + listWidth, top, width - margin, height - margin), selected, now);
+        var detail = new SKRect(margin * 2 + listWidth, top, width - margin, height - margin);
+        if (ComparedWith is null)
+        {
+            DrawTake(canvas, detail, selected, takes.Count > 1, now);
+            return;
+        }
+        var (earlier, later) = ComparedWith.At < selected.At ? (ComparedWith, selected) : (selected, ComparedWith);
+        DrawComparison(canvas, detail, (When(earlier.At, now), earlier.Card.Score), (When(later.At, now), later.Card.Score),
+            [("speed", SpeedOf(earlier), SpeedOf(later)), ("hit", $"{earlier.HitPercent()}%", $"{later.HitPercent()}%"), ("best streak", $"{earlier.BestStreak}", $"{later.BestStreak}"),
+             ("off by", $"{Math.Abs(earlier.AverageLate) * 1000:0} ms", $"{Math.Abs(later.AverageLate) * 1000:0} ms")],
+            Comparison.Bars(earlier, later, songBars), "bar", "click = play the newer round back from there", later.Length, (area, at) => buttons.Add((area, HistoryAction.Replay, later, Math.Max(0.01, at - 1.5))));
+        Button(canvas, "Stop comparing", detail.Right, detail.Top + 6 * u, HistoryAction.Compare, null, PanelLight);
     }
 
     private void DrawList(SKCanvas canvas, SKRect area, IReadOnlyList<Take> takes, Take selected, Take record, DateTime now)
@@ -106,6 +118,7 @@ public sealed class HistoryView : Drawing
             var hover = box.Contains(Mouse) && area.Contains(Mouse);
             Fill(canvas, box, take == selected ? PanelLight : hover ? Mix(Panel, PanelLight, 0.5f) : Panel, 10 * u);
             if (take == selected) Fill(canvas, new SKRect(box.Left, box.Top + 12 * u, box.Left + 4 * u, box.Bottom - 12 * u), Right, 2 * u);
+            if (take == ComparedWith) Outline(canvas, box, Earlier, 2 * u, 10 * u);
             var visible = SKRect.Intersect(box, area);
             buttons.Add((visible, HistoryAction.Select, take, 0));
 
@@ -148,13 +161,13 @@ public sealed class HistoryView : Drawing
             var size = Math.Max(3 * u, chart.Height * shown[i].Card.Score / Math.Max(1, highest));
             var bar = new SKRect(chart.Left + i * step, chart.Bottom - size, chart.Left + (i + 1) * step - Math.Min(4 * u, step * 0.25f), chart.Bottom);
             var hit = new SKRect(bar.Left, chart.Top, bar.Right, chart.Bottom);
-            Fill(canvas, bar, shown[i] == selected ? Right : hit.Contains(Mouse) ? Mix(Right, Panel, 0.3f) : Mix(Right, Panel, 0.6f), 3 * u);
+            Fill(canvas, bar, shown[i] == selected ? Right : shown[i] == ComparedWith ? Earlier : hit.Contains(Mouse) ? Mix(Right, Panel, 0.3f) : Mix(Right, Panel, 0.6f), 3 * u);
             buttons.Add((hit, HistoryAction.Select, shown[i], 0));
         }
         return area.Bottom;
     }
 
-    private void DrawTake(SKCanvas canvas, SKRect area, Take take, DateTime now)
+    private void DrawTake(SKCanvas canvas, SKRect area, Take take, bool more, DateTime now)
     {
         var card = take.Card;
         Write(canvas, $"{card.Score:N0}", area.Left, area.Top + 48 * u, 58 * u, Text, SKTextAlign.Left, true);
@@ -166,7 +179,8 @@ public sealed class HistoryView : Drawing
         facts.Add($"{take.BestStreak} in a row");
         facts.Add(Math.Abs(take.AverageLate) < 0.015 ? "timing spot on" : $"usually {Math.Abs(take.AverageLate) * 1000:0} ms {(take.AverageLate > 0 ? "late" : "early")}");
         Write(canvas, string.Join("  ·  ", facts), area.Left, area.Top + 80 * u, 18 * u, Quiet, SKTextAlign.Left);
-        Button(canvas, "Play it back", area.Right, area.Top + 6 * u, HistoryAction.Replay, take, Mix(Right, Background, 0.35f), -3);
+        var left = Button(canvas, "Play it back", area.Right, area.Top + 6 * u, HistoryAction.Replay, take, Mix(Right, Background, 0.35f), -3);
+        if (more) Button(canvas, "Compare...", left - 10 * u, area.Top + 6 * u, HistoryAction.Compare, null, PanelLight);
 
         var y = area.Top + 106 * u;
         y = DrawLosses(canvas, new SKRect(area.Left, y, area.Right, y + 206 * u), take) + 16 * u;

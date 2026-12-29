@@ -40,7 +40,22 @@ internal sealed class SoundMenu
         engine.SetVolume(SoundPart.Right, settings.RightVolume / 100.0);
         engine.SetVolume(SoundPart.Left, settings.LeftVolume / 100.0);
         engine.SetVolume(SoundPart.Band, settings.BandVolume / 100.0);
+        engine.SetVolume(SoundPart.Click, settings.BandVolume / 100.0);
+        ApplyVolume();
     }
+
+    /// <summary>The Windows volume mixer has no say over ASIO, so we need a volume of our own.</summary>
+    public int MasterVolume
+    {
+        get => settings.Volume;
+        set
+        {
+            settings.Volume = value;
+            ApplyVolume();
+        }
+    }
+
+    private void ApplyVolume() => engine.Master = Math.Pow(settings.Volume / 70.0, 2);
 
     public static string OctaveName(int octave) => octave == 0 ? "normal octave" : $"{octave:+0;-0} octave{(Math.Abs(octave) > 1 ? "s" : "")}";
 

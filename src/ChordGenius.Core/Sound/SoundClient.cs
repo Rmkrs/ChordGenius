@@ -8,10 +8,14 @@ public sealed class SoundClient : IDisposable
 {
     private const string ProgramName = "ChordGenius.Sound.exe";
     private readonly Instrument?[] instruments = new Instrument?[2];
-    private readonly double?[] volumes = new double?[3];
+    private readonly double[] volumes = [1, 1, 1, 1];
+    private double master = 1, bandGain = 1;
     private readonly Lock sending = new();
     private Process? program;
-    private volatile NoteRing? ring;
+    private volatile NoteRing? ring, voice;
+    private int microphone = -1;
+    internal const float LevelSteps = 10000;
+    internal static string VoiceOf(string link) => link + "-voice";
     private volatile SoundStatus status = new(false, null, "", 0, 0, 0, 0, 0);
 
     public bool Running => status.Running;
@@ -27,6 +31,33 @@ public sealed class SoundClient : IDisposable
     public string? BandFile { get; set; }
     public bool HasBand => Running && BandFile is not null;
 
+    /// <summary>The names of the inputs of the audio interface.</summary>
+    public IReadOnlyList<string> Inputs => status.Inputs.Length == 0 ? [] : status.Inputs.Split('\n');
+    public bool Listening => status.Listening;
+
+    /// <summary>The input to listen to, or -1 for none: then no input is even opened.</summary>
+    public int Microphone
+    {
+        get => microphone;
+        set
+        {
+            if (microphone == value) return;
+            microphone = value;
+            Send(new SoundCommand(SoundCommandKind.Microphone, Value: value));
+        }
+    }
+
+    /// <summary>What the voice did, a hundred times a second. Pitch is a MIDI note number with a fraction; null = no clear note.</summary>
+    public bool TryHear(out double? pitch, out double level)
+    {
+        (pitch, level) = (null, 0);
+        if (voice is not { } from || !from.TryRead(out var loud, out var bits)) return false;
+        level = (int)loud / LevelSteps;
+        var note = BitConverter.Int32BitsToSingle(bits);
+        if (note > 0) pitch = note;
+        return true;
+    }
+
     /// <summary>It started or stopped, has a problem, or another sound is ready. Raised on any thread.</summary>
     public event Action? Changed;
 
@@ -37,8 +68,9 @@ public sealed class SoundClient : IDisposable
         {
             if (program is null || program.HasExited) Launch();
             if (BandFile is not null) Send(new SoundCommand(SoundCommandKind.Band, Text: BandFile));
-            for (var part = 0; part < volumes.Length; part++) if (volumes[part] is { } volume) Send(new SoundCommand(SoundCommandKind.Volume, (SoundPart)part, volume));
+            for (var part = 0; part < volumes.Length; part++) SendVolume((SoundPart)part);
             for (var hand = 0; hand < instruments.Length; hand++) if (instruments[hand] is { } instrument) Send(new SoundCommand(SoundCommandKind.Instrument, (SoundPart)hand, Instrument: instrument));
+            Send(new SoundCommand(SoundCommandKind.Microphone, Value: microphone));
             Send(new SoundCommand(SoundCommandKind.Start, Text: driver));
         }
         catch (Exception e) when (e is IOException or InvalidOperationException or System.ComponentModel.Win32Exception)
@@ -57,18 +89,46 @@ public sealed class SoundClient : IDisposable
         {
             case 0: ring?.Write(SoundPart.Right, message); break;
             case 1: ring?.Write(SoundPart.Left, message); break;
-            case drums: ring?.Write(SoundPart.Band, message); break;
+            case drums: ring?.Write(SoundPart.Click, message); break; // levelled the same in every song
         }
     }
 
     public void PlayBand(int message) => ring?.Write(SoundPart.Band, message);
+    public void PlayClick(int message) => ring?.Write(SoundPart.Click, message);
 
     public void SetVolume(SoundPart part, double volume)
     {
         if (volumes[(int)part] == volume) return;
         volumes[(int)part] = volume;
-        Send(new SoundCommand(SoundCommandKind.Volume, part, volume));
+        SendVolume(part);
     }
+
+    /// <summary>Of everything together; 1 = normal.</summary>
+    public double Master
+    {
+        get => master;
+        set
+        {
+            if (master == value) return;
+            master = value;
+            for (var part = 0; part < volumes.Length; part++) SendVolume((SoundPart)part);
+        }
+    }
+
+    /// <summary>Makes the band of this song as loud as that of any other.</summary>
+    public double BandGain
+    {
+        get => bandGain;
+        set
+        {
+            if (bandGain == value) return;
+            bandGain = value;
+            SendVolume(SoundPart.Band);
+        }
+    }
+
+    private void SendVolume(SoundPart part) =>
+        Send(new SoundCommand(SoundCommandKind.Volume, part, volumes[(int)part] * master * (part == SoundPart.Band ? bandGain : 1)));
 
     public void SetInstrument(bool left, Instrument instrument)
     {
@@ -84,6 +144,7 @@ public sealed class SoundClient : IDisposable
         var name = $"ChordGenius-{Guid.NewGuid():N}";
         var notes = new NoteRing(name, create: true);
         ring = notes;
+        voice = new NoteRing(VoiceOf(name), create: true);
         var started = new Process
         {
             StartInfo = new ProcessStartInfo(Path.Combine(AppContext.BaseDirectory, ProgramName), name)
@@ -107,7 +168,7 @@ public sealed class SoundClient : IDisposable
     {
         var old = status;
         status = news;
-        if ((old.Running, old.Problem, old.Loaded, old.Driver) != (news.Running, news.Problem, news.Loaded, news.Driver)) Changed?.Invoke();
+        if ((old.Running, old.Problem, old.Loaded, old.Driver, old.Inputs, old.Listening) != (news.Running, news.Problem, news.Loaded, news.Driver, news.Inputs, news.Listening)) Changed?.Invoke();
     }
 
     private void Send(SoundCommand command)
@@ -132,6 +193,8 @@ public sealed class SoundClient : IDisposable
         program = null;
         ring?.Dispose();
         ring = null;
+        voice?.Dispose();
+        voice = null;
         if (old is null) return;
         try { old.StandardInput.Close(); }
         catch (Exception e) when (e is IOException or InvalidOperationException) { }

@@ -72,8 +72,37 @@ public static class MusicXmlSong
         var beats = new List<double>();
         foreach (var (m, start) in starts)
             for (var q = 0.0; q < lengths[m] - 0.01; q += parts[0].Measures.ElementAtOrDefault(m)?.Beat ?? 1) beats.Add(time.Seconds(start + q));
-        return new Song(title, tracks, chords, starts.Select(s => time.Seconds(s.At)).ToList(), beats);
+        return new Song(title, tracks, chords, starts.Select(s => time.Seconds(s.At)).ToList(), beats) { Lyrics = LyricReader.AutoLines(Syllables(parts.Select(p => p.Measures).ToList(), starts, time)) };
     }
+
+    /// <summary>The words of the first part that has any. When bars are repeated, the second time gets the second verse if there is one.</summary>
+    private static List<Syllable> Syllables(List<List<Measure>> parts, List<(int Measure, double At)> starts, TempoMap time)
+    {
+        var result = new List<Syllable>();
+        if (parts.FirstOrDefault(p => p.Any(m => m.Notes.Any(n => n.Words.Count > 0))) is not { } sung) return result;
+        var played = new Dictionary<int, int>();
+        foreach (var (m, start) in starts.Where(s => s.Measure < sung.Count))
+        {
+            var verse = played[m] = played.GetValueOrDefault(m) + 1;
+            foreach (var n in sung[m].Notes.OrderBy(n => n.At))
+            {
+                var (from, to) = (time.Seconds(start + n.At), time.Seconds(start + n.At + n.Length));
+                if (n.Words.Count == 0)
+                {
+                    // A note without words goes on with the last ones
+                    if (result.Count > 0 && from - result[^1].End < 0.05 && to > result[^1].End) result[^1] = result[^1] with { End = to };
+                    continue;
+                }
+                var (_, text, newWord) = n.Words[Math.Min(verse, n.Words.Count) - 1];
+                result.Add(new Syllable(from, to, text, newWord));
+            }
+        }
+        return result;
+    }
+
+    private static List<(string Verse, string Text, bool NewWord)> ReadWords(XElement note) => note.Elements("lyric")
+        .Select(l => ((string?)l.Attribute("number") ?? "1", string.Concat(l.Elements("text").Select(t => t.Value)).Trim(), (string?)l.Element("syllabic") is not ("middle" or "end")))
+        .Where(l => l.Item2.Length > 0).OrderBy(l => l.Item1, StringComparer.Ordinal).ToList();
 
     private static void ReadPart(XElement part, List<Measure> measures)
     {
@@ -106,7 +135,7 @@ public static class MusicXmlSong
                         var start = e.Element("chord") is null ? position : previous;
                         if (e.Element("pitch") is { } pitch)
                             measure.Notes.Add(new Note(start, length, Pitch(pitch, "step", "alter") + 12 * ((int)Number(pitch.Element("octave")) + 1) + transpose,
-                                Math.Max(1, (int)Number(e.Element("staff"))), e.Elements("tie").Any(x => (string?)x.Attribute("type") == "stop")));
+                                Math.Max(1, (int)Number(e.Element("staff"))), e.Elements("tie").Any(x => (string?)x.Attribute("type") == "stop"), ReadWords(e)));
                         if (e.Element("chord") is null) { previous = position; position += length; }
                         break;
                     case "harmony":
@@ -215,7 +244,7 @@ public static class MusicXmlSong
         }
     }
 
-    private sealed record Note(double At, double Length, int Pitch, int Staff, bool TieStop);
+    private sealed record Note(double At, double Length, int Pitch, int Staff, bool TieStop, List<(string Verse, string Text, bool NewWord)> Words);
 
     /// <summary>Positions in quarter notes from the start of the measure.</summary>
     private sealed class Measure

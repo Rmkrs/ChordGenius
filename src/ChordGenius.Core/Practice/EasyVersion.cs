@@ -61,7 +61,7 @@ public sealed class EasyVersion
     }
 
     /// <summary>The highest note at every moment, each ending where the next begins.</summary>
-    private static List<SongNote> TopLine(IReadOnlyList<SongNote> notes)
+    internal static List<SongNote> TopLine(IReadOnlyList<SongNote> notes)
     {
         var line = new List<SongNote>();
         foreach (var note in notes.OrderBy(n => n.Start).ThenByDescending(n => n.Pitch))

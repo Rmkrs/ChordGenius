@@ -19,11 +19,22 @@ internal sealed class PracticeForm : Form
     private readonly SKGLControl canvas = new() { Dock = DockStyle.Fill };
     private readonly ToolStrip bar = new() { GripStyle = ToolStripGripStyle.Hidden, Padding = new Padding(8, 4, 8, 4), Font = new Font("Segoe UI", 10.5f) };
     private readonly ToolStripButton playButton = new("Play");
-    private readonly ToolStripDropDownButton songMenu = new("Song"), modeMenu = new(), speedMenu = new(), trackMenu = new("Melody"), handsMenu = new("Hands"), leftMenu = new(), rightMenu = new(), timingMenu = new(), loopMenu = new();
+    private readonly ToolStripDropDownButton songMenu = new("Song"), modeMenu = new(), speedMenu = new(), trackMenu = new("Melody"), handsMenu = new("Hands"), leftMenu = new(), rightMenu = new(), timingMenu = new(), loopMenu = new(), lyricsMenu = new("Lyrics"), microphoneMenu = new();
     private readonly ToolStripButton historyButton = new("History");
     private readonly ToolStripButton backingButton = new() { CheckOnClick = true };
     private readonly ToolStripSplitButton metronomeMenu = new();
+    private readonly TrackBar volumeBar = new() { Minimum = 0, Maximum = 100, LargeChange = 5, SmallChange = 2, TickStyle = TickStyle.None, AutoSize = false, TabStop = false };
+    private readonly ToolStripLabel volumeLabel = new() { Alignment = ToolStripItemAlignment.Right };
     private readonly HistoryView history = new();
+    private readonly SungHistoryView sungHistory = new();
+    private SungRound? selectedSung;
+    private readonly SingView singing = new();
+    private WrittenWords? written;
+    private IReadOnlyList<LyricLine> words = [];
+    private List<SungRound> sung = [];
+    /// <summary>The beginnings of the lines so far, while the player is pointing them out.</summary>
+    private List<double>? tapped;
+    private List<string> tapLines = [];
     private readonly TakeStore store = new(
         Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "ChordGenius", "history"),
         file => Microsoft.VisualBasic.FileIO.FileSystem.DeleteFile(file, Microsoft.VisualBasic.FileIO.UIOption.OnlyErrorDialogs, Microsoft.VisualBasic.FileIO.RecycleOption.SendToRecycleBin));
@@ -54,12 +65,18 @@ internal sealed class PracticeForm : Form
         KeyPreview = true;
         AllowDrop = true;
 
-        foreach (ToolStripItem item in new ToolStripItem[] { songMenu, new ToolStripSeparator(), playButton, new ToolStripButton("Restart", null, (_, _) => Restart()), new ToolStripSeparator(), modeMenu, speedMenu, loopMenu, timingMenu, handsMenu, trackMenu, leftMenu, rightMenu, backingButton, metronomeMenu, new ToolStripSeparator(), historyButton })
+        foreach (ToolStripItem item in new ToolStripItem[] { songMenu, new ToolStripSeparator(), playButton, new ToolStripButton("Restart", null, (_, _) => Restart()), new ToolStripSeparator(), modeMenu, speedMenu, loopMenu, timingMenu, handsMenu, trackMenu, leftMenu, rightMenu, backingButton, metronomeMenu, lyricsMenu, microphoneMenu, new ToolStripSeparator(), historyButton })
         {
             item.DisplayStyle = ToolStripItemDisplayStyle.Text;
             item.Margin = new Padding(2, 0, 2, 0);
             bar.Items.Add(item);
         }
+        volumeBar.Value = sounds.MasterVolume;
+        volumeBar.ValueChanged += (_, _) => { sounds.MasterVolume = volumeBar.Value; ShowVolume(); };
+        volumeBar.MouseUp += (_, _) => settings.Save();
+        bar.Items.Add(new ToolStripControlHost(volumeBar) { Alignment = ToolStripItemAlignment.Right, AutoSize = false, Size = new Size(150, 26) });
+        bar.Items.Add(volumeLabel);
+        ShowVolume();
         playButton.Click += (_, _) => TogglePause();
         historyButton.Click += (_, _) => ToggleHistory();
         player.TakeFinished += take => { if (IsHandleCreated && !IsDisposed) BeginInvoke(() => Keep(take)); };
@@ -69,7 +86,7 @@ internal sealed class PracticeForm : Form
         metronomeMenu.ButtonClick += (_, _) => ToggleMetronome();
         metronomeMenu.DropDownOpening += (_, _) => FillMetronome();
         FillMetronome();
-        foreach (var (menu, fill) in new (ToolStripDropDownButton, Action)[] { (songMenu, FillSongs), (modeMenu, FillModes), (speedMenu, FillSpeeds), (timingMenu, FillTimings), (loopMenu, FillLoops), (trackMenu, FillTracks), (handsMenu, FillHands), (leftMenu, () => sounds.Fill(leftMenu.DropDownItems, left: true)), (rightMenu, () => sounds.Fill(rightMenu.DropDownItems, left: false)) })
+        foreach (var (menu, fill) in new (ToolStripDropDownButton, Action)[] { (songMenu, FillSongs), (modeMenu, FillModes), (speedMenu, FillSpeeds), (timingMenu, FillTimings), (loopMenu, FillLoops), (lyricsMenu, FillLyrics), (microphoneMenu, FillMicrophones), (trackMenu, FillTracks), (handsMenu, FillHands), (leftMenu, () => sounds.Fill(leftMenu.DropDownItems, left: true)), (rightMenu, () => sounds.Fill(rightMenu.DropDownItems, left: false)) })
         {
             fill();
             menu.DropDownOpening += (_, _) => fill();
@@ -81,23 +98,39 @@ internal sealed class PracticeForm : Form
         canvas.PaintSurface += (_, e) => Draw(e.Surface.Canvas, e.BackendRenderTarget.Width, e.BackendRenderTarget.Height);
         canvas.MouseWheel += (_, e) =>
         {
-            if (showHistory) history.Scroll(Math.Sign(e.Delta));
+            if (showHistory && Sings) sungHistory.Scroll(Math.Sign(e.Delta));
+            else if (showHistory) history.Scroll(Math.Sign(e.Delta));
             else view.Ahead = settings.Ahead = Math.Clamp(view.Ahead * (e.Delta > 0 ? 0.9 : 1.1), 1, 10);
         };
-        canvas.MouseDown += (_, e) => { if (showHistory) history.StartDrag(e.X, e.Y); };
+        canvas.MouseDown += (_, e) =>
+        {
+            if (showHistory) { if (!Sings) history.StartDrag(e.X, e.Y); }
+            else if (OnLevelMeter(e.X, e.Y)) { singing.MovesThreshold = true; SetThreshold(singing.LevelAt(e.Y)); }
+        };
+        canvas.MouseUp += (_, _) =>
+        {
+            if (!singing.MovesThreshold) return;
+            singing.MovesThreshold = false;
+            settings.Save();
+            FillMicrophones();
+        };
         canvas.MouseUp += (_, _) => { if (history.EndDrag() is { } piece && showHistory) StartLoop(piece); };
         canvas.MouseClick += (_, e) =>
         {
+            if (singing.MovesThreshold) return; // the click that ends moving the line
             if (!showHistory) TogglePause();
+            else if (Sings) ClickSungHistory(e.X, e.Y);
             else if (!history.Dragging) ClickHistory(e.X, e.Y);
         };
+        player.SungFinished += (points, percent, notes, voice) => { if (IsHandleCreated && !IsDisposed) BeginInvoke(() => KeepSung(points, percent, notes, voice)); };
         player.LoopDone += round => { if (IsHandleCreated && !IsDisposed) BeginInvoke(() => ShowRound(round)); };
         canvas.MouseMove += (_, e) =>
         {
-            history.Mouse = new SkiaSharp.SKPoint(e.X, e.Y);
-            canvas.Cursor = showHistory && history.At(e.X, e.Y) is not null ? Cursors.Hand : Cursors.Default;
+            history.Mouse = sungHistory.Mouse = new SkiaSharp.SKPoint(e.X, e.Y);
+            if (singing.MovesThreshold) SetThreshold(singing.LevelAt(e.Y));
+            canvas.Cursor = singing.MovesThreshold || OnLevelMeter(e.X, e.Y) ? Cursors.SizeNS : showHistory && (Sings ? sungHistory.At(e.X, e.Y) is not null : history.At(e.X, e.Y) is not null) ? Cursors.Hand : Cursors.Default;
         };
-        canvas.MouseLeave += (_, _) => history.Mouse = new SkiaSharp.SKPoint(-1, -1);
+        canvas.MouseLeave += (_, _) => history.Mouse = sungHistory.Mouse = new SkiaSharp.SKPoint(-1, -1);
         DragEnter += (_, e) => e.Effect = e.Data?.GetDataPresent(DataFormats.FileDrop) == true ? DragDropEffects.Copy : DragDropEffects.None;
         DragDrop += (_, e) => { if (e.Data?.GetData(DataFormats.FileDrop) is string[] { Length: > 0 } files) OpenFile(files[0]); };
         view.Ahead = settings.Ahead;
@@ -115,16 +148,31 @@ internal sealed class PracticeForm : Form
             switch (keyData)
             {
                 case Keys.Escape: ToggleHistory(); return true;
+                case Keys.Up when Sings: SelectNextSung(-1); return true;
+                case Keys.Down when Sings: SelectNextSung(1); return true;
+                case Keys.Enter when Sings: ToggleHistory(); return true;
+                case Keys.Delete when Sings: if (selectedSung is not null) RemoveSung(selectedSung); return true;
                 case Keys.Up: SelectNext(-1); return true;
                 case Keys.Down: SelectNext(1); return true;
                 case Keys.Enter when selected is not null: StartReplay(selected, null); return true;
                 case Keys.Delete when selected is not null: Remove(selected); return true;
             }
         }
+        if (tapped is not null)
+        {
+            switch (keyData)
+            {
+                case Keys.Enter: TapLine(); return true;
+                case Keys.Escape: StopTapping(keep: false); return true;
+            }
+        }
         switch (keyData)
         {
             case Keys.H: ToggleHistory(); return true;
             case Keys.M: ToggleMetronome(); return true;
+            case Keys.OemMinus or Keys.Subtract: ChangeVolume(-5); return true;
+            case Keys.Oemplus or Keys.Add: ChangeVolume(5); return true;
+            case Keys.K: SetMode(settings.Mode == PracticeMode.Sing ? beforeSinging : PracticeMode.Sing); return true;
             case Keys.L: if (Looping) StopLoop(); else LoopHere(2); return true;
             case Keys.Escape when replaying is not null: ToggleHistory(); return true;
             case Keys.Escape when Looping: StopLoop(); return true;
@@ -143,10 +191,13 @@ internal sealed class PracticeForm : Form
     protected override void OnFormClosed(FormClosedEventArgs e)
     {
         service.RoliButton -= OnRoliButton;
+        engine.Microphone = -1;
         player.Dispose();
         settings.Save();
         view.Dispose();
         history.Dispose();
+        sungHistory.Dispose();
+        singing.Dispose();
         base.OnFormClosed(e);
     }
 
@@ -163,12 +214,19 @@ internal sealed class PracticeForm : Form
             shownOctave = settings.RightOctave();
             ShowSounds();
         }
-        view.OnRoli = service.InputName is { } name && RoliLights.Supports(name);
+        view.OnRoli = singing.OnRoli = sungHistory.OnRoli = service.InputName is { } name && RoliLights.Supports(name);
         // Another keyboard was plugged in: lay the song out again for its size
         if (service.InputName is { } keyboard && keyboard != openedKeyboard && song is not null) Arrange();
         if (problem is not null) view.DrawMessage(target, width, height, "That didn't work", problem);
+        else if (showHistory && Sings) sungHistory.Draw(target, width, height, song?.Title ?? "", sung, selectedSung, words, song?.Length ?? 1, DateTime.Now);
         else if (showHistory) history.Draw(target, width, height, song?.Title ?? "", takes, selected, DateTime.Now, song?.Bars ?? []);
-        else player.With((session, now) => { session.Update(now); view.Draw(target, width, height, session, now); });
+        else player.With((session, now) =>
+        {
+            session.Update(now);
+            if (session.Mode == PracticeMode.Sing && player.Judge is { } judge) singing.Draw(target, width, height, session, judge);
+            else view.Draw(target, width, height, session, now);
+        });
+        if (tapped is not null && player.With((s, _) => s.Finished)) StopTapping(keep: true);
         if (replaying is not null && !showHistory && player.With((s, _) => s.Finished)) ShowHistory(replaying);
         var playing = player.With((s, _) => !s.Paused && !s.Finished);
         var text = playing ? "Pause" : "Play";
@@ -218,6 +276,7 @@ internal sealed class PracticeForm : Form
     private void OpenSong(Song opened, string? path)
     {
         problem = null;
+        CloseHistory();
         song = opened;
         melodyTrack = opened.GuessMelody();
         settings.LastSong = path ?? opened.Title;
@@ -226,6 +285,12 @@ internal sealed class PracticeForm : Form
         try { takes = store.Load(song); }
         catch (Exception e) when (e is IOException or UnauthorizedAccessException) { takes = []; }
         mastered = store.LoadLoops(song);
+        written = store.LoadWords(song);
+        sung = store.LoadSung(song);
+        selectedSung = sung.FirstOrDefault();
+        sungHistory.Open();
+        tapped = null;
+        singing.Task = null;
         selected = takes.FirstOrDefault();
         history.Open();
         ShowRecord();
@@ -248,7 +313,10 @@ internal sealed class PracticeForm : Form
 
     private void ToggleHistory()
     {
-        if (showHistory) CloseHistory(); else ShowHistory(replaying ?? selected);
+        if (!showHistory) { ShowHistory(replaying ?? selected); return; }
+        CloseHistory();
+        // After the result of a song: ready to sing it again
+        if (Sings) player.With((s, now) => { if (s.Finished) { s.Restart(); s.SetPaused(true, now); } });
     }
 
     private void ShowHistory(Take? take)
@@ -263,13 +331,78 @@ internal sealed class PracticeForm : Form
     private void CloseHistory()
     {
         showHistory = false;
+        sungHistory.Result = null;
+        history.ComparedWith = null;
+        sungHistory.ComparedWith = null;
         canvas.Cursor = Cursors.Default;
+    }
+
+    /// <summary>Singing has a history of its own.</summary>
+    private bool Sings => settings.Mode == PracticeMode.Sing;
+
+    private void SelectNextSung(int step)
+    {
+        if (selectedSung is null || sung.Count == 0) return;
+        if (sungHistory.ComparedWith is { } other) sungHistory.ComparedWith = Neighbour(sung, other, selectedSung, step);
+        else selectedSung = sung[Math.Clamp(sung.IndexOf(selectedSung) + step, 0, sung.Count - 1)];
+    }
+
+    /// <summary>The next round up or down the list, stepping over the one that it is compared with.</summary>
+    private static T Neighbour<T>(List<T> rounds, T from, T skip, int step) where T : class
+    {
+        var index = rounds.IndexOf(from) + step;
+        if (index >= 0 && index < rounds.Count && ReferenceEquals(rounds[index], skip)) index += step;
+        return index >= 0 && index < rounds.Count ? rounds[index] : from;
+    }
+
+    /// <summary>To compare with: the round before this one, or else the one after it.</summary>
+    private static T? Before<T>(List<T> rounds, T? selected) where T : class
+    {
+        if (selected is null || rounds.Count < 2) return null;
+        var index = rounds.IndexOf(selected);
+        return rounds[index + 1 < rounds.Count ? index + 1 : index - 1];
+    }
+
+    private void ClickSungHistory(int x, int y)
+    {
+        if (sungHistory.At(x, y) is not { } clicked) return;
+        switch (clicked.Action)
+        {
+            case SungAction.Close: ToggleHistory(); break;
+            case SungAction.Select when sungHistory.ComparedWith is null: selectedSung = clicked.Round; break;
+            case SungAction.Select: if (!ReferenceEquals(clicked.Round, selectedSung)) sungHistory.ComparedWith = clicked.Round; break;
+            case SungAction.Compare: sungHistory.ComparedWith = sungHistory.ComparedWith is null ? Before(sung, selectedSung) : null; break;
+            case SungAction.Remove when clicked.Round is not null: RemoveSung(clicked.Round); break;
+            case SungAction.SingFrom:
+                const double before = 3; // seconds, to get into it
+                CloseHistory();
+                player.With((s, now) => { s.Seek(Math.Max(-1, clicked.At - before * s.Speed)); s.SetPaused(false, now); });
+                break;
+        }
+    }
+
+    private void RemoveSung(SungRound round)
+    {
+        if (song is null || MessageBox.Show(this, $"Remove the round of {HistoryView.When(round.At, DateTime.Now)} with {round.Points:N0} points? This can't be undone.", "ChordGenius", MessageBoxButtons.OKCancel, MessageBoxIcon.Question, MessageBoxDefaultButton.Button2) != DialogResult.OK) return;
+        sungHistory.ComparedWith = null;
+        var index = sung.IndexOf(round);
+        var left = sung.Where(r => !ReferenceEquals(r, round)).ToList();
+        try { store.SaveSung(song, left); }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException)
+        {
+            MessageBox.Show(this, e.Message, "ChordGenius", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+            return;
+        }
+        sung = left;
+        selectedSung = sung.Count == 0 ? null : sung[Math.Clamp(index, 0, sung.Count - 1)];
+        singing.Record = sung.Count > 0 ? sung.Max(s => s.Points) : 0;
     }
 
     private void SelectNext(int step)
     {
         if (selected is null || takes.Count == 0) return;
-        selected = takes[Math.Clamp(takes.IndexOf(selected) + step, 0, takes.Count - 1)];
+        if (history.ComparedWith is { } other) history.ComparedWith = Neighbour(takes, other, selected, step);
+        else selected = takes[Math.Clamp(takes.IndexOf(selected) + step, 0, takes.Count - 1)];
     }
 
     private void ClickHistory(int x, int y)
@@ -278,7 +411,9 @@ internal sealed class PracticeForm : Form
         switch (clicked.Action)
         {
             case HistoryAction.Close: CloseHistory(); break;
-            case HistoryAction.Select: selected = clicked.Take; break;
+            case HistoryAction.Select when history.ComparedWith is null: selected = clicked.Take; break;
+            case HistoryAction.Select: if (clicked.Take != selected) history.ComparedWith = clicked.Take; break;
+            case HistoryAction.Compare: history.ComparedWith = history.ComparedWith is null ? Before(takes, selected) : null; break;
             case HistoryAction.Remove when clicked.Take is not null: Remove(clicked.Take); break;
             case HistoryAction.RemoveAll:
                 if (MessageBox.Show(this, $"Remove all {takes.Count} rounds of {song?.Title}? They go to the recycle bin.", "ChordGenius", MessageBoxButtons.OKCancel, MessageBoxIcon.Question, MessageBoxDefaultButton.Button2) == DialogResult.OK)
@@ -296,6 +431,7 @@ internal sealed class PracticeForm : Form
             MessageBox.Show(this, e.Message, "ChordGenius", MessageBoxButtons.OK, MessageBoxIcon.Warning);
             return false;
         }
+        history.ComparedWith = null;
         var index = takes.IndexOf(take);
         takes.Remove(take);
         if (selected == take) selected = takes.Count == 0 ? null : takes[Math.Clamp(index, 0, takes.Count - 1)];
@@ -450,7 +586,10 @@ internal sealed class PracticeForm : Form
         if (song is null) return;
         replaying = null;
         openedKeyboard = service.InputName;
-        player.Open(new Arrangement(song, melodyTrack, KeyRange.Of(openedKeyboard), settings.Split, settings.TopNoteOnly, settings.Easy));
+        // Singing goes with the real melody, not with a version that is easy for the fingers
+        var sings = settings.Mode == PracticeMode.Sing;
+        player.Open(new Arrangement(song, melodyTrack, KeyRange.Of(openedKeyboard), settings.Split, sings || settings.TopNoteOnly, !sings && settings.Easy));
+        FitWords();
         FillTracks();
         ApplyOptions();
         FillLoops();
@@ -467,6 +606,8 @@ internal sealed class PracticeForm : Form
     private void ApplyOptions()
     {
         player.LightsOn = settings.KeyLights;
+        ListenOrNot();
+        view.Words = settings.ShowLyrics ? words : [];
         player.With((s, _) => (s.PictureDelay, s.BackingLead) = (settings.PressBeforeLineMs / 1000.0, BackingLead));
         if (replaying is not null)
         {
@@ -476,6 +617,7 @@ internal sealed class PracticeForm : Form
         }
         player.With((s, _) =>
         {
+            s.MelodyHelp = tapped is null ? settings.MelodyHelp : 1;
             s.Configure(settings.Mode, settings.RightIsMine, settings.LeftIsMine);
             if (s.Loop is null) s.Speed = settings.Speed; // a loop looks after its own speed
         });
@@ -490,6 +632,7 @@ internal sealed class PracticeForm : Form
 
     private void Obey(RoliCommand command)
     {
+        if (tapped is not null && command == RoliCommand.PlayPause) { TapLine(); return; }
         switch (command)
         {
             case RoliCommand.PlayPause: TogglePause(); break;
@@ -569,6 +712,17 @@ internal sealed class PracticeForm : Form
         item.ForeColor = on ? Color.FromArgb(0x6D, 0xF2, 0x9C) : Color.FromArgb(0x9A, 0xA0, 0xB0);
     }
 
+    private void ShowVolume() => volumeLabel.Text = $"Volume: {volumeBar.Value}";
+
+    private void ChangeVolume(int step)
+    {
+        volumeBar.Value = Math.Clamp(volumeBar.Value + step, volumeBar.Minimum, volumeBar.Maximum);
+        var text = $"Volume {volumeBar.Value}";
+        view.Notice(text);
+        singing.Notice(text);
+        settings.Save();
+    }
+
     private void ToggleMetronome() => SetMetronome(!settings.Metronome, settings.MetronomeLevel);
 
     private void SetMetronome(bool on, double level)
@@ -622,10 +776,178 @@ internal sealed class PracticeForm : Form
             (PracticeMode.Learn, "Learn", "Learn: waits until you press the right key"),
             (PracticeMode.Play, "Play", "Play: keeps going, a miss costs your points"),
             (PracticeMode.Listen, "Listen", "Listen: the computer plays"),
+            (PracticeMode.Sing, "Sing", "Sing: karaoke, with points for singing in tune (K)"),
         ];
         modeMenu.Text = $"Mode: {modes.First(m => m.Mode == settings.Mode).Name}";
         modeMenu.DropDownItems.Clear();
-        foreach (var mode in modes) modeMenu.DropDownItems.Add(Item(mode.Description, settings.Mode == mode.Mode, () => { settings.Mode = mode.Mode; EndReplay(); ApplyOptions(); }));
+        foreach (var mode in modes) modeMenu.DropDownItems.Add(Item(mode.Description, settings.Mode == mode.Mode, () => SetMode(mode.Mode)));
+    }
+
+    private void SetMode(PracticeMode mode)
+    {
+        var otherNotes = (mode == PracticeMode.Sing) != (settings.Mode == PracticeMode.Sing);
+        if (tapped is not null) StopTapping(keep: false);
+        CloseHistory();
+        if (mode == PracticeMode.Sing && settings.Mode != PracticeMode.Sing) beforeSinging = settings.Mode;
+        settings.Mode = mode;
+        if (otherNotes) Arrange(); else { EndReplay(); ApplyOptions(); }
+    }
+
+    /// <summary>Where the K key goes back to.</summary>
+    private PracticeMode beforeSinging = PracticeMode.Play;
+
+    private bool HasWrittenWords => written is { Text.Length: > 0 };
+
+    private void FitWords()
+    {
+        if (song is null) return;
+        var melody = song.SungLine(melodyTrack);
+        words = HasWrittenWords ? LyricFitter.Fit(written!.Text, melody, written.Starts) : song.Lyrics;
+        singing.Words = words;
+        singing.Record = sung.Count > 0 ? sung.Max(s => s.Points) : 0;
+        singing.IsNewRecord = false;
+        player.SetJudge(new SingJudge(melody, words) { Threshold = VoiceThreshold });
+        FillLyrics();
+    }
+
+    private bool OnLevelMeter(int x, int y) => !showHistory && settings.Mode == PracticeMode.Sing && singing.OnMeter(x, y);
+
+    private void SetThreshold(int db)
+    {
+        const int softest = -52, loudest = -6; // the pitch detector itself hears nothing below the first
+        settings.VoiceThresholdDb = Math.Clamp(db, softest, loudest);
+        player.With((_, _) => { if (player.Judge is { } judge) judge.Threshold = VoiceThreshold; });
+    }
+
+    private double VoiceThreshold => Math.Pow(10, settings.VoiceThresholdDb / 20.0);
+
+    /// <summary>The microphone is only open in Sing mode.</summary>
+    private void ListenOrNot()
+    {
+        var on = settings.Mode == PracticeMode.Sing && replaying is null && tapped is null;
+        engine.Microphone = on ? settings.Microphone : -1;
+        microphoneMenu.Visible = settings.Mode == PracticeMode.Sing;
+        timingMenu.Visible = handsMenu.Visible = settings.Mode != PracticeMode.Sing;
+        FillMicrophones();
+        singing.NoMicrophone = !on ? "" : !engine.Running ? "Nobody is listening: choose \"Sound comes from ChordGenius itself\" to use a microphone" : engine.Inputs.Count == 0 ? "This audio driver has no microphone input" : engine.Listening ? null : engine.Problem ?? "Opening the microphone...";
+    }
+
+    private void KeepSung(int points, double percent, List<SungMark> notes, VoiceLine voice)
+    {
+        if (song is null) return;
+        var before = singing.Record;
+        singing.IsNewRecord = points > before;
+        sung.Insert(0, new SungRound(DateTime.Now, points, Math.Round(percent, 1), settings.Speed, notes));
+        selectedSung = sung[0];
+        singing.Record = Math.Max(singing.Record, points);
+        try
+        {
+            store.SaveSung(song, sung);
+            store.SaveVoice(song, voice);
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException)
+        {
+            singing.Notice($"This round could not be saved: {e.Message}");
+            return;
+        }
+        if (!Sings || !player.With((s, _) => s.Finished)) return; // already on to something else
+        ShowHistory(null);
+        sungHistory.Open();
+        sungHistory.Result = (sung[0], before);
+    }
+
+    private void FillMicrophones()
+    {
+        var inputs = engine.Inputs;
+        microphoneMenu.Text = $"Microphone: {(settings.Microphone < inputs.Count ? inputs[settings.Microphone] : "none")}";
+        microphoneMenu.DropDownItems.Clear();
+        for (var i = 0; i < inputs.Count; i++)
+        {
+            var index = i;
+            microphoneMenu.DropDownItems.Add(Item(inputs[i], i == settings.Microphone, () => { settings.Microphone = index; ApplyOptions(); }));
+        }
+        if (inputs.Count > 0) microphoneMenu.DropDownItems.Add(new ToolStripSeparator());
+        foreach (var (name, limit) in new[] { ("Counts: everything it hears", -52), ("Counts: not the quietest sounds", -40), ("Counts: only normal singing", -32), ("Counts: only loud or close by", -24) })
+            microphoneMenu.DropDownItems.Add(Item(name, settings.VoiceThresholdDb == limit, () => { SetThreshold(limit); ApplyOptions(); }));
+        microphoneMenu.DropDownItems.Add(new ToolStripMenuItem($"Now {settings.VoiceThresholdDb} dB: drag the line on the level meter") { Enabled = false });
+        microphoneMenu.DropDownItems.Add(new ToolStripSeparator());
+        foreach (var (name, level) in new[] { ("Melody: only the band, no help", 0.0), ("Melody: softly along", 0.45), ("Melody: clearly along", 0.9) })
+            microphoneMenu.DropDownItems.Add(Item(name, Math.Abs(settings.MelodyHelp - level) < 0.01, () => { settings.MelodyHelp = level; ApplyOptions(); }));
+    }
+
+    private void FillLyrics()
+    {
+        lyricsMenu.DropDownItems.Clear();
+        lyricsMenu.DropDownItems.Add(Item("Show the words while playing", settings.ShowLyrics, () => { settings.ShowLyrics = !settings.ShowLyrics; ApplyOptions(); }));
+        lyricsMenu.DropDownItems.Add(new ToolStripSeparator());
+        lyricsMenu.DropDownItems.Add(Item(HasWrittenWords ? "Change the words..." : "Paste the words...", false, EditWords));
+        if (HasWrittenWords)
+        {
+            lyricsMenu.DropDownItems.Add(Item("Point out where the lines begin...", false, StartTapping));
+            if (written!.Starts.Count > 0) lyricsMenu.DropDownItems.Add(Item("Forget where the lines begin", false, () => KeepWords(written with { Starts = [] })));
+        }
+        lyricsMenu.DropDownItems.Add(new ToolStripSeparator());
+        lyricsMenu.DropDownItems.Add(new ToolStripMenuItem(HasWrittenWords ? $"Your words: {words.Count} lines" : words.Count > 0 ? $"From the file: {words.Count} lines" : "This song has no words yet") { Enabled = false });
+    }
+
+    private void KeepWords(WrittenWords changed)
+    {
+        if (song is null) return;
+        written = changed;
+        try { store.SaveWords(song, changed); }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException) { view.Notice($"The words could not be saved: {e.Message}"); }
+        FitWords();
+        ApplyOptions();
+    }
+
+    private void EditWords()
+    {
+        if (song is null) return;
+        player.With((s, now) => { if (!s.Finished) s.SetPaused(true, now); });
+        using var dialog = new WordsForm(song.Title, written?.Text ?? "");
+        if (dialog.ShowDialog(this) != DialogResult.OK) return;
+        var text = dialog.Words;
+        var same = written is not null && LyricFitter.Lines(text).Count == LyricFitter.Lines(written.Text).Count;
+        KeepWords(new WrittenWords(text, same ? written!.Starts : []));
+    }
+
+    /// <summary>Plays the song with the melody, while the player presses a key at the beginning of every line.</summary>
+    private void StartTapping()
+    {
+        if (!HasWrittenWords) return;
+        CloseHistory();
+        if (Looping) StopLoop();
+        tapLines = LyricFitter.Lines(written!.Text);
+        tapped = [];
+        settings.Mode = PracticeMode.Sing;
+        Arrange();
+        singing.Words = [];
+        ShowTask();
+        player.With((s, now) => { s.Restart(); s.SetPaused(false, now); });
+    }
+
+    private void ShowTask()
+    {
+        if (tapped is null) return;
+        singing.Task = $"{(singing.OnRoli ? ">  or Enter" : "Enter")}  when this line begins:   {tapLines[tapped.Count]}";
+    }
+
+    private void TapLine()
+    {
+        if (tapped is null) return;
+        tapped.Add(Math.Max(0, player.With((s, _) => s.Position)));
+        if (tapped.Count == tapLines.Count) StopTapping(keep: true); else ShowTask();
+    }
+
+    private void StopTapping(bool keep)
+    {
+        if (tapped is not { } starts) return;
+        tapped = null;
+        singing.Task = null;
+        player.With((s, now) => s.SetPaused(true, now));
+        if (keep && starts.Count > 0) KeepWords(written! with { Starts = starts });
+        else { FitWords(); ApplyOptions(); }
+        player.With((s, _) => s.Restart());
     }
 
     private void FillSpeeds()
@@ -684,7 +1006,7 @@ internal sealed class PracticeForm : Form
         trackMenu.DropDownItems.Clear();
         if (song is null) return;
         var several = song.Tracks.Count(t => !t.IsDrums) > 1;
-        trackMenu.Text = $"Melody: {(several && melodyTrack >= 0 ? song.Tracks[melodyTrack].Name + ", " : "")}{(settings.Easy ? "easy" : "as written")}";
+        trackMenu.Text = $"Melody: {(several && melodyTrack >= 0 ? song.Tracks[melodyTrack].Name + ", " : "")}{(settings.Easy && settings.Mode != PracticeMode.Sing ? "easy" : "as written")}";
         trackMenu.DropDownItems.Add(Item("Easy: one note at a time, simple chords", settings.Easy, () => { settings.Easy = true; Arrange(); }));
         trackMenu.DropDownItems.Add(Item("As written, with every note", !settings.Easy, () => { settings.Easy = false; Arrange(); }));
         trackMenu.DropDownItems.Add(new ToolStripSeparator());

@@ -1,3 +1,4 @@
+using ChordGenius.Core.Practice;
 using System.Text;
 using ChordGenius.Core.Sound;
 
@@ -65,5 +66,16 @@ public class SoundTests
         for (var i = 0; i < 10_000; i++) from.Write(SoundPart.Right, i); // nobody is listening: the oldest are lost
         Assert.True(to.TryRead(out _, out var first));
         Assert.Equal(10_000 - 4096, first);
+    }
+
+    [Fact]
+    public void A_big_loud_band_is_turned_down_and_a_small_quiet_one_up()
+    {
+        static SongTrack Track(int channel, int volume, int velocity) => new("t", channel, 0, Enumerable.Range(0, 100).Select(i => new SongNote(i * 0.5, 0.5, 60, velocity)).ToList(), volume);
+        var one = BandLevel.Gain([Track(0, 127, 127)]);
+        Assert.Equal(one / 2, BandLevel.Gain([.. Enumerable.Range(0, 4).Select(c => Track(c, 127, 127))]), 3); // four times the power
+        Assert.True(BandLevel.Gain([Track(0, 100, 90)]) > one);
+        Assert.Equal(one, BandLevel.Gain([Track(0, 127, 127), Track(1, 0, 90)]), 3); // a silent track makes no difference
+        Assert.Equal(1, BandLevel.Gain([]));
     }
 }

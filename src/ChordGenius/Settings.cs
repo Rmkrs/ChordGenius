@@ -32,6 +32,8 @@ internal sealed class Settings
     public string AudioDriver { get; set; } = "";
     public string RightSound { get; set; } = "SalamanderGrandPiano-V3+20200602.sf2|0|0";
     public string LeftSound { get; set; } = "GeneralUser-GS.sf2|0|50";
+    /// <summary>Of everything together: 70 is normal, 100 twice as loud.</summary>
+    public int Volume { get; set => field = Math.Clamp(value, 0, 100); } = 70;
     /// <summary>In percent.</summary>
     public int RightVolume { get; set; } = 100;
     public int LeftVolume { get; set; } = 60;

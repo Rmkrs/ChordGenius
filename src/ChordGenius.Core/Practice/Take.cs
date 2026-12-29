@@ -74,6 +74,10 @@ public sealed record Take
     public Arrangement Arrange(Song song) => new(song, MelodyTrack, Range, Split, TopNoteOnly, Easy);
 }
 
+/// <summary>Words that the player added to a song.</summary>
+/// <param name="Starts">When the lines begin, as far as the player pointed that out.</param>
+public sealed record WrittenWords(string Text, List<double> Starts);
+
 /// <summary>Keeps the history of every song: one small file per take, in one folder per song.</summary>
 public sealed class TakeStore(string folder, Action<string>? delete = null)
 {
@@ -125,6 +129,28 @@ public sealed class TakeStore(string folder, Action<string>? delete = null)
         File.WriteAllText(LoopsOf(song), JsonSerializer.Serialize(loops));
         return loops;
     }
+
+    private T? Read<T>(Song song, string name) where T : class
+    {
+        var file = Path.Combine(FolderOf(song), name);
+        try { return File.Exists(file) ? JsonSerializer.Deserialize<T>(File.ReadAllText(file)) : null; }
+        catch (Exception e) when (e is IOException or JsonException or UnauthorizedAccessException) { return null; }
+    }
+
+    private void Write<T>(Song song, string name, T value)
+    {
+        Directory.CreateDirectory(FolderOf(song));
+        File.WriteAllText(Path.Combine(FolderOf(song), name), JsonSerializer.Serialize(value));
+    }
+
+    public WrittenWords? LoadWords(Song song) => Read<WrittenWords>(song, "words.lyrics");
+    public void SaveWords(Song song, WrittenWords words) => Write(song, "words.lyrics", words);
+    /// <summary>Newest first.</summary>
+    public List<SungRound> LoadSung(Song song) => Read<List<SungRound>>(song, "sung.rounds") ?? [];
+    /// <summary>Only of the latest round.</summary>
+    public VoiceLine? LoadVoice(Song song) => Read<VoiceLine>(song, "latest.voice");
+    public void SaveVoice(Song song, VoiceLine voice) => Write(song, "latest.voice", voice);
+    public void SaveSung(Song song, List<SungRound> rounds) => Write(song, "sung.rounds", rounds);
 
     public void Remove(Take take)
     {

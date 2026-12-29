@@ -94,6 +94,12 @@ using (var historyView = new HistoryView())
     using var surface = SKSurface.Create(new SKImageInfo(2560, 1390));
     void Paint() => historyView.Draw(surface.Canvas, 2560, 1390, joy.Song.Title, takes, takes[0], DateTime.Now, joy.Song.Bars);
     Paint();
+    (historyView.ComparedWith, historyView.Mouse) = (takes[^1], new SKPoint(1500, 1000));
+    Paint();
+    using (var compared = surface.Snapshot())
+    using (var png = compared.Encode(SKEncodedImageFormat.Png, 90)) File.WriteAllBytes(Path.Combine(folder, "compare-bars.png"), png.ToArray());
+    historyView.ComparedWith = null;
+    Paint();
     historyView.StartDrag(1330, 1000);
     historyView.Mouse = new SKPoint(1520, 1000);
     Paint();
@@ -123,6 +129,90 @@ for (var n = 0; n < 60000 && !mastered.LoopMastered; n += 2)
 }
 (view.OnRoli, view.NextLoop) = (true, "bars 35-36");
 Save("13-mastered", mastered, 60000, 2560, 1390);
+// Words of our own, so that the pictures can be shown to anyone
+const string ownWords = """
+    Every key that I am pressing
+    lights up in a line of blue
+    One more time from the beginning
+    and the chords are coming too
+    """;
+var sungLine = joy.Song.SungLine(0);
+var ownLines = LyricFitter.Fit(ownWords, sungLine);
+foreach (var l in ownLines) Console.WriteLine($"{l.Start:0.0}-{l.End:0.0} {l.Text} ({l.Syllables.Count})");
+var judge = new SingJudge(sungLine, ownLines) { Threshold = 0.012 };
+using (var sing = new SingView { Words = ownLines, Record = 41_250 })
+{
+    var karaoke = Start(joy, PracticeMode.Sing);
+    var shake = new Random(4);
+    double clock = 0;
+    var wander = 0.0;
+    void SingUntil(double until)
+    {
+        for (; karaoke.Position < until; clock += 10)
+        {
+            karaoke.Update(clock);
+            wander = wander * 0.95 + (shake.NextDouble() - 0.5) * 0.35;
+            var note = sungLine.FirstOrDefault(n => n.Start <= karaoke.Position && n.End - 0.06 > karaoke.Position);
+            judge.Hear(karaoke.Position, note is null ? null : note.Pitch - 12 + wander + (note.Start is > 13 and < 14 ? 1.7 : 0), note is null ? 0.001 : note.Start is > 14.3 and < 15.5 ? 0.009 : 0.08);
+        }
+    }
+    foreach (var (name, until) in new[] { ("14-sing", 14.6), ("17-sing-begins", 15.75), ("15-sing-start", -0.8) })
+    {
+        if (until < 0) { karaoke = Start(joy, PracticeMode.Sing); clock = 0; }
+        SingUntil(until);
+        using var surface = SKSurface.Create(new SKImageInfo(2560, 1338));
+        sing.Draw(surface.Canvas, 2560, 1338, karaoke, judge);
+        using var image = surface.Snapshot();
+        using var data = image.Encode(SKEncodedImageFormat.Png, 90);
+        File.WriteAllBytes(Path.Combine(folder, name + ".png"), data.ToArray());
+    }
+}
+// A song of your own: dotnet run ... -- <folder> <song> <second> <second> ...
+if (args.Length > 2)
+{
+    var song = Song.Load(args[1]);
+    var melody = song.GuessMelody();
+    var tune = song.SungLine(melody);
+    using var sing = new SingView { Words = song.Lyrics };
+    foreach (var second in args.Skip(2).Select(double.Parse))
+    {
+        var session = Start(new Arrangement(song, melody, KeyRange.Of("ROLI Piano"), 60), PracticeMode.Sing);
+        for (double clock = 0; session.Position < second; clock += 10) session.Update(clock);
+        using var surface = SKSurface.Create(new SKImageInfo(2560, 1332));
+        sing.Draw(surface.Canvas, 2560, 1332, session, new SingJudge(tune, song.Lyrics) { Threshold = 0.08 });
+        using var image = surface.Snapshot();
+        using var data = image.Encode(SKEncodedImageFormat.Png, 90);
+        File.WriteAllBytes(Path.Combine(folder, $"own-{second:0}.png"), data.ToArray());
+    }
+    // Rounds that nobody sang, only to see what the history looks like
+    var chance = new Random(7);
+    List<SungMark> Imagine(double skill) => song.Lyrics.SelectMany(l => { var line = Math.Clamp(skill + (chance.NextDouble() - 0.5) * 0.9, 0, 1); return tune.Where(n => n.Start >= l.Start - 0.05 && n.Start < l.End - 0.01).Select(n => new SungMark(n.Start, n.Length, n.Pitch, chance.NextDouble() < line ? 1 : Math.Round(chance.NextDouble() * 0.8, 2) is var p and > 0.15 ? p : 0)); }).ToList();
+    var rounds = new[] { 0.8, 0.7, 0.72, 0.5 }.Select((skill, i) => { var notes = Imagine(skill); var part = notes.Sum(n => n.Part * n.Length) / notes.Sum(n => n.Length); return new SungRound(DateTime.Now.AddHours(-i * 9), (int)(part * SingJudge.Best), part * 100, 1, i == 3 ? null : notes); }).ToList();
+    using var sungView = new SungHistoryView();
+    using (var surface = SKSurface.Create(new SKImageInfo(2560, 1332)))
+    {
+        (sungView.ComparedWith, sungView.Mouse) = (rounds[2], new SKPoint(1500, 1000));
+        sungView.Draw(surface.Canvas, 2560, 1332, song.Title, rounds, rounds[0], song.Lyrics, song.Length, DateTime.Now);
+        using var image = surface.Snapshot();
+        using var data = image.Encode(SKEncodedImageFormat.Png, 90);
+        File.WriteAllBytes(Path.Combine(folder, "compare.png"), data.ToArray());
+        sungView.ComparedWith = null;
+    }
+    foreach (var (name, round, mouse) in new[] { ("sung-1", 0, new SKPoint(1500, 900)), ("sung-2", 3, new SKPoint(300, 300)) })
+    {
+        using var surface = SKSurface.Create(new SKImageInfo(2560, 1332));
+        sungView.Mouse = mouse;
+        sungView.Result = round == 0 ? (rounds[0], rounds.Skip(1).Max(r => r.Points)) : null;
+        sungView.Draw(surface.Canvas, 2560, 1332, song.Title, rounds, rounds[round], song.Lyrics, song.Length, DateTime.Now);
+        using var image = surface.Snapshot();
+        using var data = image.Encode(SKEncodedImageFormat.Png, 90);
+        File.WriteAllBytes(Path.Combine(folder, name + ".png"), data.ToArray());
+    }
+}
+view.Words = ownLines;
+var withWords = Start(joy, PracticeMode.Listen);
+Save("16-play-with-words", withWords, PlayUntil(withWords, 11.2), 2560, 1338);
+view.Words = [];
 var ready = new PracticeSession(joy, _ => { });
 ready.Configure(PracticeMode.Play, true, true);
 ready.Update(650);

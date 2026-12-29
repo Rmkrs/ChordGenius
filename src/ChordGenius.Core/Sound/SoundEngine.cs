@@ -10,11 +10,12 @@ namespace ChordGenius.Core.Sound;
 /// already has and never changes them: other programs and recordings depend on those. Create, start and stop it on one STA thread.
 /// </summary>
 /// <param name="collect">Called before every block on the audio thread, to hand new notes to the mixer.</param>
-internal sealed class SoundEngine(Action<SoundMixer> collect) : IDisposable
+/// <param name="heard">Gets the pitch and loudness of the voice, on the audio thread.</param>
+internal sealed class SoundEngine(Action<SoundMixer> collect, Action<float, float> heard) : IDisposable
 {
     private readonly Dictionary<string, Task<SoundFont>> fonts = [];
     private readonly Instrument?[] wanted = new Instrument?[2];
-    private readonly double[] volumes = [1, 1, 1];
+    private readonly double[] volumes = [1, 1, 1, 1];
     private AsioOut? output;
     private Source? source;
     private SoundMixer? mixer;
@@ -36,9 +37,13 @@ internal sealed class SoundEngine(Action<SoundMixer> collect) : IDisposable
     /// <summary>The interface has new settings and must be opened again. Raised on any thread.</summary>
     public event Action? RestartNeeded;
 
+    /// <summary>The input with the microphone, or -1 to leave every input closed. Takes effect at the next <see cref="Start"/>.</summary>
+    public int Microphone { get; set; } = -1;
+    private string inputs = "";
+    private bool listening;
     private int loadedCount;
 
-    public SoundStatus Status => new(Running, Problem, Driver, DelayMs, Late, Math.Round(SlowestRenderMs, 2), Math.Round(LongestGapMs, 2), loadedCount);
+    public SoundStatus Status => new(Running, Problem, Driver, DelayMs, Late, Math.Round(SlowestRenderMs, 2), Math.Round(LongestGapMs, 2), loadedCount, inputs, listening);
 
     /// <param name="driver">Empty = the first one that answers.</param>
     public bool Start(string driver)
@@ -46,7 +51,9 @@ internal sealed class SoundEngine(Action<SoundMixer> collect) : IDisposable
         Stop();
         Problem = null;
         var candidates = driver.Length > 0 ? [driver] : AsioOut.GetDriverNames();
-        foreach (var name in candidates)
+        // When the microphone cannot be opened there must still be sound
+        string? deaf = null;
+        foreach (var (name, microphone) in candidates.SelectMany(n => Microphone >= 0 ? new[] { (n, Microphone), (n, -1) } : [(n, -1)]))
         {
             try
             {
@@ -54,14 +61,15 @@ internal sealed class SoundEngine(Action<SoundMixer> collect) : IDisposable
                 mixer = new SoundMixer(rate);
                 source = new Source(mixer, collect);
                 output = new AsioOut(name);
-                output.Init(source);
+                inputs = string.Join('\n', Enumerable.Range(0, output.DriverInputChannelCount).Select(output.AsioInputChannelName));
+                Open(output, source, rate, microphone);
                 DelayMs = output.PlaybackLatency * 1000.0 / rate;
                 for (var part = 0; part < volumes.Length; part++) mixer.SetVolume((SoundPart)part, volumes[part]);
                 output.Play();
                 // Not earlier: some drivers also ask for this while they are being opened, every time again
                 output.DriverResetRequest += (_, _) => RestartNeeded?.Invoke();
                 Driver = name;
-                Problem = null;
+                Problem = deaf;
                 foreach (var left in new[] { false, true }) if (wanted[left ? 1 : 0] is { } instrument) Load(left ? SoundPart.Left : SoundPart.Right, instrument);
                 if (BandFile is not null) Load(SoundPart.Band, null);
                 return true;
@@ -70,10 +78,32 @@ internal sealed class SoundEngine(Action<SoundMixer> collect) : IDisposable
             {
                 Stop();
                 Problem = $"{name}: {e.Message}";
+                if (microphone >= 0) deaf = $"The microphone could not be opened: {e.Message}";
             }
         }
         Problem ??= "No ASIO audio driver found";
         return false;
+    }
+
+    private void Open(AsioOut driver, Source sound, int rate, int microphone)
+    {
+        if (microphone < 0 || microphone >= driver.DriverInputChannelCount)
+        {
+            driver.Init(sound);
+            return;
+        }
+        // What comes in is only measured, never kept
+        var detector = new PitchDetector(rate, heard);
+        var samples = Array.Empty<float>();
+        driver.InputChannelOffset = microphone;
+        driver.InitRecordAndPlayback(sound, 1, rate);
+        driver.AudioAvailable += (_, e) =>
+        {
+            if (samples.Length < e.SamplesPerBuffer) samples = new float[e.SamplesPerBuffer];
+            e.GetAsInterleavedSamples(samples);
+            detector.Add(samples.AsSpan(0, e.SamplesPerBuffer));
+        };
+        listening = true;
     }
 
     private static int CurrentRate(string name)
@@ -90,7 +120,7 @@ internal sealed class SoundEngine(Action<SoundMixer> collect) : IDisposable
     public void Stop()
     {
         var old = output;
-        (output, source, mixer) = (null, null, null);
+        (output, source, mixer, listening) = (null, null, null, false);
         try { old?.Stop(); old?.Dispose(); }
         catch (Exception) { } // the interface is already gone, so there is nothing left to stop
     }
@@ -120,7 +150,7 @@ internal sealed class SoundEngine(Action<SoundMixer> collect) : IDisposable
                 // A newer choice may have been made while this one was loading
                 if (target != mixer || (instrument is not null && wanted[(int)part] != instrument)) return;
                 if (instrument is null) target.SetBand(loaded); else target.SetInstrument(part, loaded, instrument);
-                Problem = null;
+                if (Problem is not null && Microphone < 0) Problem = null;
                 Interlocked.Increment(ref loadedCount);
             }
             catch (Exception e) { Problem = $"{Path.GetFileName(instrument?.File ?? BandFile)}: {e.Message}"; }
